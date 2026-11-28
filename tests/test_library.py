@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from conftest import make_library
 
-from volocity_reader import DirectorySource, MetakitError, MetakitReader, open_library
+from volocity_reader import DirectorySource, MetakitError, MetakitReader, MissingDataError, open_library
 from volocity_reader.metakit import Stream, read_bp_int
 
 
@@ -45,14 +45,27 @@ def test_a_file_source_can_stand_in_for_the_filesystem(library):
     assert "Data/101.aisf" in opened
 
 
-def test_images_without_pixel_files_are_dropped(library):
-    path, _ = library
+def test_images_without_pixel_files_stay_listed_under_their_own_names(library):
+    path, stacks = library
     (path.parent / "Data" / "100.aisf").unlink()
     lib = open_library(path)
-    # Bio-Formats drops the stack but keeps the name list as is, so the remaining image takes the
-    # first name; kept for compatibility with Bio-Formats/bioio.
-    assert [im.name for im in lib.images] == ["Plate/leaf_1"]
-    assert lib.images[0].size_z == 2
+    # Bio-Formats drops the stack but not its name, so leaf_2 would be called leaf_1.
+    assert [(im.name, im.missing) for im in lib.images] == [("Plate/leaf_1", True), ("Plate/leaf_2", False)]
+    missing = lib.images[0]
+    assert missing.size_z is None and missing.dtype is None and missing.shape is None
+    assert missing.pixel_size_um == pytest.approx(0.25)
+    with pytest.raises(MissingDataError, match="leaf_1"):
+        lib.read(0)
+    with pytest.raises(MissingDataError):
+        lib.read_plane(0, 0)
+    assert np.array_equal(lib.read(1), stacks["leaf_2"])
+
+
+def test_an_empty_channels_folder_is_a_missing_image_not_a_crash(tmp_path):
+    stacks = {"a": np.ones((1, 2, 3), np.uint16), "b": np.full((2, 2, 3), 7, np.uint16)}
+    lib = open_library(make_library(tmp_path / "lib", stacks, no_channels={"a"}))
+    assert [(im.name, im.missing) for im in lib.images] == [("Plate/a", True), ("Plate/b", False)]
+    assert np.array_equal(lib.read(1), stacks["b"])
 
 
 def test_metakit_rejects_other_files():
@@ -97,9 +110,34 @@ def test_read_matches_plane_by_plane_reads(library):
         assert stack.flags.c_contiguous and stack.flags.writeable
 
 
-def test_planes_past_the_end_of_the_file_read_as_zeros(library):
+@pytest.mark.parametrize(("z", "channel", "t"), [(99, 0, 0), (-1, 0, 0), (0, 1, 0), (0, 0, 1), (0, -1, 0)])
+def test_out_of_range_planes_are_an_index_error(library, z, channel, t):
     lib = open_library(library[0])
-    assert not lib.read_plane(0, z=99).any()
+    with pytest.raises(IndexError):
+        lib.read_plane(0, z, channel, t)
+
+
+@pytest.mark.parametrize("keep_planes", [0.5, 1, 2.5])
+def test_truncated_files_are_an_error_not_a_smaller_pixel_type(tmp_path, keep_planes):
+    stacks = {"cut": np.ones((3, 20, 30), np.uint16), "whole": np.full((2, 20, 30), 9, np.uint16)}
+    path = make_library(tmp_path / "lib", stacks)
+    f = path.parent / "Data" / "100.aisf"
+    f.write_bytes(f.read_bytes()[: 256 + int(keep_planes * 1200)])  # Bio-Formats would call it uint8
+    lib = open_library(path)
+    assert [im.name for im in lib.images] == ["Plate/cut", "Plate/whole"]
+    with pytest.raises(MissingDataError, match="truncated"):
+        lib.read(0)
+    assert np.array_equal(lib.read(1), stacks["whole"])
+
+
+def test_unknown_pixel_layouts_are_an_error(tmp_path):
+    path = make_library(tmp_path / "lib", {"a": np.zeros((2, 3, 4), np.uint16)})
+    f = path.parent / "Data" / "100.aisf"
+    f.write_bytes(f.read_bytes() + bytes(2 * 3 * 4 * 3))  # 5 bytes per pixel
+    lib = open_library(path)
+    assert lib.images[0].name == "Plate/a"  # opening still works
+    with pytest.raises(ValueError, match="5 bytes per pixel"):
+        assert lib.images[0].size_z
 
 
 def test_big_endian_pixels_are_returned_in_native_order(tmp_path):

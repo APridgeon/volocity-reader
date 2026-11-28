@@ -17,6 +17,11 @@ so images, names and sizes come out the same; LZO-compressed "clipping" data is 
 Opening a library reads only the .mvd2 (and the small .dat files it links to); everything else at
 that point is `exists`/`size`. Each image's pixel-file header is read the first time its size, type or
 pixels are asked for, so listing a library in a cloud-synced folder doesn't download its pixel data.
+
+Where Bio-Formats' behaviour is a bug, this reader parts from it: images whose pixel files are missing
+stay listed under their own names (`missing=True`) instead of being dropped and shifting later names;
+missing or truncated data raises MissingDataError instead of reading as zeros; and pixel types,
+big-endian headers and short files are handled as described in the README.
 """
 
 from __future__ import annotations
@@ -36,6 +41,20 @@ from volocity_reader.metakit import MetakitReader, Stream, _i32
 DATA_DIR = "Data"
 SIGNATURE_SIZE = 13
 EMBEDDED = "<embedded>"
+
+# bytes per pixel in an .aisf file -> (rgb, bytes per sample, float)
+_PIXEL_LAYOUTS = {
+    1: (False, 1, False),
+    2: (False, 2, False),
+    4: (False, 4, True),
+    3: (True, 1, False),
+    6: (True, 2, False),
+    12: (True, 4, True),
+}
+
+
+class MissingDataError(LookupError):
+    """The pixels asked for aren't in the library: the file is missing, or too short to hold them."""
 
 
 class FileSource(Protocol):
@@ -70,14 +89,15 @@ class DirectorySource:
 class ImageInfo:
     """One image stack (a Bio-Formats series).
 
-    `index`, `name`, `channel_names` and the calibration are known when the library opens. The sizes,
-    `dtype` and `rgb` come from the image's pixel-file header, which is read the first time one of them
-    is used.
+    `index`, `name`, `channel_names`, the calibration and `missing` are known when the library opens.
+    The sizes, `dtype` and `rgb` come from the image's pixel-file header, which is read the first time
+    one of them is used. An image whose pixel file isn't in the library has `missing=True`, sizes, `dtype`
+    and `shape` of None, and raises MissingDataError when read.
     """
 
     _FIELDS = (
         "index", "name", "size_x", "size_y", "size_z", "size_c", "size_t", "dtype",
-        "pixel_size_um", "pixel_size_y_um", "z_step_um", "channel_names", "rgb",
+        "pixel_size_um", "pixel_size_y_um", "z_step_um", "channel_names", "rgb", "missing",
     )  # fmt: skip
 
     def __init__(
@@ -89,8 +109,10 @@ class ImageInfo:
         pixel_size_y_um: float | None,
         z_step_um: float | None,
         channel_names: list[str] | None = None,
+        missing: bool = False,
     ):
         self._library = library
+        self.missing = missing
         self.index = index
         self.name = name  # the sample's path in the library, e.g. 'Plate/leaf_1' (as Bio-Formats' image name)
         self.pixel_size_um = pixel_size_um
@@ -98,40 +120,42 @@ class ImageInfo:
         self.z_step_um = z_step_um
         self.channel_names = channel_names
 
-    def _stack(self) -> _Stack:
-        return self._library._loaded_stack(self.index)
+    def _get(self, attr: str):
+        return None if self.missing else getattr(self._library._loaded_stack(self.index), attr)
 
     @property
-    def size_x(self) -> int:
-        return self._stack().size_x
+    def size_x(self) -> int | None:
+        return self._get("size_x")
 
     @property
-    def size_y(self) -> int:
-        return self._stack().size_y
+    def size_y(self) -> int | None:
+        return self._get("size_y")
 
     @property
-    def size_z(self) -> int:
-        return self._stack().size_z
+    def size_z(self) -> int | None:
+        return self._get("size_z")
 
     @property
-    def size_c(self) -> int:
-        return self._stack().size_c
+    def size_c(self) -> int | None:
+        return self._get("size_c")
 
     @property
-    def size_t(self) -> int:
-        return self._stack().size_t
+    def size_t(self) -> int | None:
+        return self._get("size_t")
 
     @property
     def rgb(self) -> bool:
-        return self._stack().rgb
+        return bool(self._get("rgb"))
 
     @property
-    def dtype(self) -> np.dtype:
-        return self._stack().dtype
+    def dtype(self) -> np.dtype | None:
+        return self._get("dtype")
 
     @property
-    def shape(self) -> tuple[int, int, int, int, int]:
-        """(t, c, z, y, x)."""
+    def shape(self) -> tuple[int, int, int, int, int] | None:
+        """(t, c, z, y, x), or None for a missing image."""
+        if self.missing:
+            return None
         return (self.size_t, self.size_c, self.size_z, self.size_y, self.size_x)
 
     def __repr__(self) -> str:
@@ -167,6 +191,7 @@ class _Stack:
     float_pixels: bool = False
     embedded: bytes | None = None
     loaded: bool = False  # header read (Library._read_dimensions)
+    missing: bool = False  # no pixel file in the library
 
     @property
     def dtype(self) -> np.dtype:
@@ -328,8 +353,8 @@ class Library:
                             f = self._data(f"{_swap32(stack_id)}.aisf")
                         stack.pixels_files[c] = f
                     else:
-                        child = self._all_children(samples[row][0])[0]
-                        stack.pixels_files[c] = self._file(samples[child][0])
+                        children = self._children.get(samples[row][0])
+                        stack.pixels_files[c] = self._file(samples[children[0]][0]) if children else None
             else:
                 f = self._file(parent)
                 if f is None or not self.source.exists(f):
@@ -359,14 +384,15 @@ class Library:
                     setattr(stack, attr, data.read_double())
             stacks.append(stack)
 
-        # Drop stacks without pixels; split stacks whose channels have different file sizes.
+        # Mark stacks without pixels as missing; split stacks whose channels have different file sizes.
+        # (Bio-Formats drops stacks without pixels but not their names, so later images take the names of
+        # earlier ones. Here they stay listed under their own names.)
         i = 0
         while i < len(stacks):
             stack = stacks[i]
-            if not self._exists(stack.pixels_files[0]):
-                # Bio-Formats drops the stack but not its name, so later images take the names of
-                # earlier ones. Kept as is so names match what Bio-Formats (and bioio) report.
-                del stacks[i]
+            if not stack.pixels_files or not self._exists(stack.pixels_files[0]):
+                stack.missing = True
+                i += 1
                 continue
             base_length = self._size(stack, stack.pixels_files[0])
             for q in range(1, len(stack.pixels_files)):
@@ -400,13 +426,14 @@ class Library:
                     pixel_size_y_um=stack.physical_y,
                     z_step_um=stack.physical_z,
                     channel_names=stack.channel_names,
+                    missing=stack.missing,
                 )
             )
 
     def _loaded_stack(self, index: int) -> _Stack:
         """The stack with its header read (once, on first use)."""
         stack = self._stacks[index]
-        if not stack.loaded:
+        if not stack.loaded and not stack.missing:
             with self._lock:
                 if not stack.loaded:
                     self._read_dimensions(stack)
@@ -440,25 +467,53 @@ class Library:
             if w - x < 0 or h - y < 0 or _i32((w - x) * (h - y)) < 0:
                 stack.little_endian = not stack.little_endian
                 s.little = stack.little_endian
-                s.seek(s.pos - 20)
+                # Bio-Formats keeps the block size it read in the wrong byte order; read it again.
+                s.seek(18)
+                stack.block_size = s.read_short() * 256
+                s.skip(5)
                 x, y, z_start, w, h = (s.read_int() for _ in range(5))
             stack.size_x = w - x
             stack.size_y = h - y
             stack.size_z = s.read_int() - z_start
             planes_per_file = stack.size_z * stack.size_t
             plane_size = stack.size_x * stack.size_y  # FormatTools.getPlaneSize while the type is still INT8
+            if planes_per_file <= 0 or plane_size <= 0:
+                raise ValueError(
+                    f"{first}: header gives {stack.size_x} x {stack.size_y} x {stack.size_z} pixels"
+                    f" and {stack.size_t} timepoint(s)"
+                )
             bytes_per_plane = (file_length - stack.block_size) // planes_per_file
-            bytes_per_pixel = bytes_per_plane // plane_size if plane_size else 0
-            if bytes_per_pixel % 3 == 0:
+            bytes_per_pixel = bytes_per_plane // plane_size
+            if bytes_per_pixel == 0:
+                raise MissingDataError(
+                    f"{first}: {file_length} bytes is less than a byte per pixel for {planes_per_file} planes"
+                    f" of {stack.size_x} x {stack.size_y}; the file looks truncated"
+                )
+            if bytes_per_pixel not in _PIXEL_LAYOUTS:
+                # Bio-Formats guesses here (0 bytes becomes 'RGB', 8 bytes is read as float32).
+                raise ValueError(
+                    f"{first}: {file_length} bytes for {planes_per_file} planes of {stack.size_x} x"
+                    f" {stack.size_y} works out at {bytes_per_pixel} bytes per pixel, which isn't a known layout"
+                )
+            rgb, bytes_per_pixel, float_pixels = _PIXEL_LAYOUTS[bytes_per_pixel]
+            if rgb:
                 stack.size_c *= 3
                 stack.rgb = True
-                bytes_per_pixel //= 3
             stack.bytes_per_pixel = bytes_per_pixel
-            stack.float_pixels = bytes_per_pixel > 2
+            stack.float_pixels = float_pixels
             timepoint = self._plane_bytes(stack) * stack.size_z
             stack.plane_padding = stack.block_size - (timepoint % stack.block_size)
             if stack.plane_padding == stack.block_size:
                 stack.plane_padding = 0
+            # A whole file is the header, the planes and at most a block of padding per timepoint. More
+            # left over means the file was cut short and the pixel type above came out too small
+            # (Bio-Formats reads a truncated 16-bit file as 8-bit).
+            spare = file_length - stack.block_size - stack.size_t * timepoint
+            if spare > stack.size_t * stack.block_size:
+                raise MissingDataError(
+                    f"{first}: {spare} bytes more than {stack.size_t * stack.size_z} planes of"
+                    f" {stack.size_x} x {stack.size_y} x {bytes_per_pixel} bytes need; the file looks truncated"
+                )
         else:
             embedded = stack.embedded is not None
             s.seek(0)
@@ -497,77 +552,94 @@ class Library:
     def _read_planes(self, index: int, zs: range, channel: int, t: int) -> np.ndarray:
         """Planes `zs` of one channel and timepoint as a (len(zs), y, x[, 3]) native-order array."""
         stack = self._loaded_stack(index)
+        label = f"image {index} ({self.images[index].name!r})"
+        if stack.missing:
+            raise MissingDataError(f"{label} has no pixel file in the library")
         if stack.clipping_data:
             raise NotImplementedError("LZO-compressed Volocity clipping data isn't supported")
         effective_c = 1 if stack.rgb else stack.size_c
         c = 0 if stack.rgb else channel
-        if c >= effective_c:
-            raise IndexError(f"channel {channel} requested but image {index} has {effective_c} channel(s)")
+        if not 0 <= c < effective_c:
+            raise IndexError(f"channel {channel} requested but {label} has {effective_c} channel(s)")
+        if not 0 <= t < stack.size_t:
+            raise IndexError(f"timepoint {t} requested but {label} has {stack.size_t} timepoint(s)")
+        for z in zs:
+            if not 0 <= z < stack.size_z:
+                raise IndexError(f"z {z} requested but {label} has {stack.size_z} z slice(s)")
         plane_size = self._plane_bytes(stack)
         shape = (stack.size_y, stack.size_x, 3) if stack.rgb else (stack.size_y, stack.size_x)
         dtype = stack.dtype
-        out = np.zeros((len(zs), *shape), dtype=dtype.newbyteorder("="))  # missing data reads as zeros
+        out = np.empty((len(zs), *shape), dtype=dtype.newbyteorder("="))
+        if len(zs) == 0:
+            return out
+        if out[0].nbytes != plane_size:
+            raise ValueError(f"a {plane_size}-byte plane doesn't hold a {shape} {dtype} array")
         name = stack.pixels_files[c]
         if not self._exists(name):
-            return out
+            raise MissingDataError(f"{label}: the file for channel {c} ({name}) isn't in the library")
         length = self._size(stack, name)
-        planes_in_file = length // plane_size
+        # A file holding one plane per timepoint. (For .aisf files this only happens when size_z is 1:
+        # otherwise the pixel-type check in _read_dimensions has already refused the file.)
+        one_per_timepoint = length // plane_size == stack.size_t
         offsets = []
         for z in zs:
-            no = c + effective_c * (z + stack.size_z * t)  # XYCZT
-            plane_index = no // effective_c
+            plane_index = z + stack.size_z * t
             padding = t * stack.plane_padding
-            if planes_in_file == stack.size_t:
+            if one_per_timepoint:
                 plane_index = t
                 padding = stack.block_size - (plane_size % stack.block_size)
                 if padding == stack.block_size:
                     padding = 0
                 padding *= t
             offset = stack.block_size + plane_index * plane_size + padding
-            offsets.append(None if offset >= length or offset + plane_size > length else offset)
-        if all(o is None for o in offsets):
-            return out
-        if out[0].nbytes != plane_size:
-            raise ValueError(f"a {plane_size}-byte plane doesn't hold a {shape} {dtype} array")
+            if offset + plane_size > length:
+                raise MissingDataError(
+                    f"{label}: plane z={z}, c={c}, t={t} would end at byte {offset + plane_size}"
+                    f" but {name} has {length} bytes"
+                )
+            offsets.append(offset)
         flat = memoryview(out.reshape(-1).view(np.uint8))
         with self._open(stack, name) as f:
             i = 0
             while i < len(offsets):  # read each run of consecutive planes in one go
-                if offsets[i] is None:
-                    i += 1
-                    continue
                 j = i + 1
                 while j < len(offsets) and offsets[j] == offsets[j - 1] + plane_size:
                     j += 1
-                _read_into(f, offsets[i], flat[i * plane_size : j * plane_size])
+                if not _read_into(f, offsets[i], flat[i * plane_size : j * plane_size]):
+                    raise MissingDataError(f"{label}: {name} ended before plane z={zs[j - 1]}, t={t}")
                 i = j
         if not dtype.isnative:
             out.byteswap(inplace=True)
         return out
 
     def read_plane(self, index: int, z: int, channel: int = 0, t: int = 0) -> np.ndarray:
-        """One (y, x) plane, or (y, x, 3) for RGB stacks. Missing data reads as zeros, as in Bio-Formats."""
+        """One (y, x) plane, or (y, x, 3) for RGB stacks. Raises MissingDataError if it isn't in the library."""
         return self._read_planes(index, range(z, z + 1), channel, t)[0]
 
     def read(self, index: int, channel: int = 0, t: int = 0) -> np.ndarray:
         """The (z, y, x) stack of one channel at one timepoint."""
+        if self._stacks[index].missing:
+            return self._read_planes(index, range(0), channel, t)  # raises MissingDataError
         return self._read_planes(index, range(self._loaded_stack(index).size_z), channel, t)
 
 
-def _read_into(f: BinaryIO, offset: int, buf: memoryview) -> None:
-    """Fill `buf` from `offset` in `f`, straight into its memory when the file object allows it."""
+def _read_into(f: BinaryIO, offset: int, buf: memoryview) -> bool:
+    """Fill `buf` from `offset` in `f`, straight into its memory when the file object allows it.
+
+    Returns False if the file ended first."""
     f.seek(offset)
     readinto = getattr(f, "readinto", None)
     if readinto is None:
         data = f.read(len(buf))
         buf[: len(data)] = data
-        return
+        return len(data) == len(buf)
     got = 0
     while got < len(buf):
         n = readinto(buf[got:])
         if not n:
-            break
+            return False
         got += n
+    return True
 
 
 def open_library(
@@ -582,4 +654,4 @@ def open_library(
     return Library(source, mvd2_name)
 
 
-__all__ = ["DirectorySource", "FileSource", "ImageInfo", "Library", "open_library"]
+__all__ = ["DirectorySource", "FileSource", "ImageInfo", "Library", "MissingDataError", "open_library"]

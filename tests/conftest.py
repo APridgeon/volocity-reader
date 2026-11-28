@@ -77,7 +77,7 @@ def aisf(stack: np.ndarray, block_size: int = 256, big_endian: bool = False) -> 
     order = ">" if big_endian else "<"
     header = bytearray(block_size)
     header[0:1] = b"M" if big_endian else b"I"
-    header[18:20] = struct.pack("<h", block_size // 256)  # read before the byte order is known
+    header[18:20] = struct.pack(f"{order}h", block_size // 256)
     header[25:49] = struct.pack(f"{order}6i", 0, 0, 0, x, y, z)  # x0, y0, z0, x1, y1, z1
     return bytes(header) + stack.astype(f"{order}u2").tobytes()
 
@@ -86,8 +86,13 @@ def sample(sample_id, parent, name_id, child_type=0, data=b"", external=None):
     return [sample_id, parent, child_type, 0, 0, 0, 0, 0, 0, 0, None, name_id, 0, data, external]
 
 
-def make_library(folder: Path, stacks: dict[str, np.ndarray], pixel_size=0.25, big_endian=False) -> Path:
-    """A library with one folder sample 'Plate' holding one image per stack (one channel each)."""
+def make_library(
+    folder: Path, stacks: dict[str, np.ndarray], pixel_size=0.25, big_endian=False, no_channels=()
+) -> Path:
+    """A library with one folder sample 'Plate' holding one image per stack (one channel each).
+
+    Images named in `no_channels` get an empty Channels folder and no pixel file.
+    """
     data_dir = folder / "Data"
     data_dir.mkdir(parents=True)
     strings = {1: "lib.mvd2\x00", 2: "Plate\x00", 3: "Channels\x00", 4: "Ch1\x00", 5: "um/pixel (X)\x00"}
@@ -105,9 +110,12 @@ def make_library(folder: Path, stacks: dict[str, np.ndarray], pixel_size=0.25, b
         samples += [
             sample(image, 2, name_id, child_type=1),
             sample(channels, image, 3),
-            sample(channel, channels, 4, data=channel_data),
             sample(calib, image, 5, data=calib_data),
         ]
+        if name in no_channels:
+            (data_dir / f"{file_id}.aisf").unlink()
+        else:
+            samples.append(sample(channel, channels, 4, data=channel_data))
     tables = [
         ("variablesView", ["varVersion:I"], [[1]]),
         ("samplesViewR", SAMPLE_COLUMNS, samples),
