@@ -67,21 +67,26 @@ class MetakitWriter:
         return bytes(self.body)
 
 
-def aisf(stack: np.ndarray, block_size: int = 256) -> bytes:
-    """A little-endian .aisf file holding a (z, y, x) uint16 stack."""
+def aisf(stack: np.ndarray, block_size: int = 256, big_endian: bool = False) -> bytes:
+    """An .aisf file holding a (z, y, x) uint16 stack.
+
+    Big-endian files only read back when size_x >= 128: the reader spots the byte order from the
+    bounds looking negative when read little-endian, as Bio-Formats does.
+    """
     z, y, x = stack.shape
+    order = ">" if big_endian else "<"
     header = bytearray(block_size)
-    header[0:1] = b"I"
-    header[18:20] = struct.pack("<h", block_size // 256)
-    header[25:49] = struct.pack("<6i", 0, 0, 0, x, y, z)  # x0, y0, z0, x1, y1, z1
-    return bytes(header) + stack.astype("<u2").tobytes()
+    header[0:1] = b"M" if big_endian else b"I"
+    header[18:20] = struct.pack("<h", block_size // 256)  # read before the byte order is known
+    header[25:49] = struct.pack(f"{order}6i", 0, 0, 0, x, y, z)  # x0, y0, z0, x1, y1, z1
+    return bytes(header) + stack.astype(f"{order}u2").tobytes()
 
 
 def sample(sample_id, parent, name_id, child_type=0, data=b"", external=None):
     return [sample_id, parent, child_type, 0, 0, 0, 0, 0, 0, 0, None, name_id, 0, data, external]
 
 
-def make_library(folder: Path, stacks: dict[str, np.ndarray], pixel_size=0.25) -> Path:
+def make_library(folder: Path, stacks: dict[str, np.ndarray], pixel_size=0.25, big_endian=False) -> Path:
     """A library with one folder sample 'Plate' holding one image per stack (one channel each)."""
     data_dir = folder / "Data"
     data_dir.mkdir(parents=True)
@@ -94,7 +99,7 @@ def make_library(folder: Path, stacks: dict[str, np.ndarray], pixel_size=0.25) -
         image, channels, channel, calib = next_id, next_id + 1, next_id + 2, next_id + 3
         next_id += 4
         file_id = 100 + k
-        (data_dir / f"{file_id}.aisf").write_bytes(aisf(stack))
+        (data_dir / f"{file_id}.aisf").write_bytes(aisf(stack, big_endian=big_endian))
         channel_data = b"\x00" * 22 + struct.pack("<i", file_id)
         calib_data = b"\x00" * 13 + struct.pack("<d", pixel_size)
         samples += [

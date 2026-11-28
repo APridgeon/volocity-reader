@@ -20,9 +20,14 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 
+import numpy as np
+
 
 class MetakitError(ValueError):
     pass
+
+
+_STRUCTS = {(little, fmt): struct.Struct(("<" if little else ">") + fmt) for little in (True, False) for fmt in "hiqfd"}
 
 
 class Stream:
@@ -32,6 +37,14 @@ class Stream:
         self.data = data
         self.pos = 0
         self.little = False  # RandomAccessInputStream defaults to big-endian
+        self._array: np.ndarray | None = None
+
+    @property
+    def array(self) -> np.ndarray:
+        """The buffer as a uint8 numpy array (made once, shares memory with `data`)."""
+        if self._array is None:
+            self._array = np.frombuffer(self.data, dtype=np.uint8)
+        return self._array
 
     def seek(self, pos: int) -> None:
         self.pos = pos
@@ -54,10 +67,11 @@ class Stream:
         return out
 
     def _unpack(self, fmt: str, size: int):
-        raw = self.read_bytes(size)
-        if len(raw) < size:
+        pos = self.pos
+        self.pos = pos + size
+        if pos < 0 or pos + size > len(self.data):
             raise EOFError
-        return struct.unpack(("<" if self.little else ">") + fmt, raw)[0]
+        return _STRUCTS[self.little, fmt].unpack_from(self.data, pos)[0]
 
     def read_short(self) -> int:
         return self._unpack("h", 2)
@@ -86,14 +100,23 @@ def _i32(value: int) -> int:
 
 def read_bp_int(stream: Stream) -> int:
     """MetakitTools.readBpInt: Metakit's variable-length integer."""
-    sign_byte = stream.read()
+    data, pos = stream.data, stream.pos
+    end = len(data)
+    sign_byte = data[pos] if pos < end else -1
+    pos += 1
     negative = sign_byte == 0
-    data_byte = stream.read() if negative else sign_byte
+    if negative:
+        data_byte = data[pos] if pos < end else -1
+        pos += 1
+    else:
+        data_byte = sign_byte
     stop_byte = data_byte
     data_bytes = []
     while (stop_byte & 0x80) == 0:
         data_bytes.append(stop_byte)
-        stop_byte = stream.read()
+        stop_byte = data[pos] if pos < end else -1
+        pos += 1
+    stream.pos = pos
     value = 0
     n = len(data_bytes)
     for i, b in enumerate(data_bytes):
@@ -161,8 +184,8 @@ def _read_element(stream: Stream, column: Column, vector_size: int, row_count: i
     return None
 
 
-def read_column(stream: Stream, column: Column, row_count: int) -> list:
-    """ColumnMap: the values of one column."""
+def _read_column_scalar(stream: Stream, column: Column, row_count: int) -> list:
+    """ColumnMap, value by value: the reference the vectorised read_column must match."""
     values: list = []
     try:
         if column.type not in ("S", "B"):  # fixed-size values
@@ -195,6 +218,93 @@ def read_column(stream: Stream, column: Column, row_count: int) -> list:
             stream.seek(fp)
     except EOFError:
         pass  # ColumnMap swallows IOExceptions and keeps what it read
+    return values
+
+
+_FIXED = {"F": ("f4", 4), "D": ("f8", 8), "L": ("i8", 8)}
+
+
+def _packed(stream: Stream, pointer: int, bits: int, count: int) -> np.ndarray | None:
+    """_read_bits for 1-, 2- and 4-bit values, all at once; None if any byte lies outside the buffer."""
+    i = np.arange(count, dtype=np.int64)
+    idx = pointer + (i * bits) // 8
+    if count and (pointer < 0 or idx[-1] >= len(stream.data)):
+        return None
+    b = stream.array[idx].astype(np.int64)
+    shift = (i % (8 // bits)) * bits
+    return (b & (((1 << bits) - 1) << shift)) >> ((8 - shift) % 8)
+
+
+def _sequential(stream: Stream, pointer: int, dtype: str, size: int, count: int) -> np.ndarray | None:
+    """`count` values of `size` bytes from `pointer`; None if they don't all fit (the scalar code hits EOF)."""
+    if pointer < 0 or pointer + count * size > len(stream.data):
+        return None
+    if size > 1:
+        dtype = ("<" if stream.little else ">") + dtype
+    return np.frombuffer(stream.data, dtype=dtype, count=count, offset=pointer)
+
+
+def _bit_values(stream: Stream, pointer: int, bits: int, count: int, signed16: bool) -> np.ndarray | None:
+    if bits in (1, 2, 4):
+        return _packed(stream, pointer, bits, count)
+    if bits == 8:
+        return _sequential(stream, pointer, "u1", 1, count)
+    if bits == 16:
+        return _sequential(stream, pointer, "i2" if signed16 else "u2", 2, count)
+    if bits >= 32:
+        return _sequential(stream, pointer, "i4", 4, count)
+    return None
+
+
+def _read_column_fast(stream: Stream, column: Column, row_count: int) -> list | None:
+    """read_column with numpy, or None where only the scalar code reproduces Java's behaviour."""
+    if row_count <= 0:
+        return None
+    kind = column.type
+    if kind not in ("S", "B"):
+        ivec_size = read_bp_int(stream)
+        if ivec_size <= 0:
+            return [None] * row_count
+        pointer = read_bp_int(stream)
+        if kind in _FIXED:
+            dtype, size = _FIXED[kind]
+            arr = _sequential(stream, pointer, dtype, size, row_count)
+        elif kind == "I":
+            bits = (ivec_size * 8) // row_count
+            if bits in (1, 2, 4, 8, 16):
+                arr = _bit_values(stream, pointer, bits, row_count, signed16=True)
+            else:
+                arr = _sequential(stream, pointer, "i4", 4, row_count)
+        else:
+            return [None] * row_count
+        return None if arr is None else arr.tolist()
+
+    read_bp_int(stream)  # total bytes
+    ivec_pointer = read_bp_int(stream)
+    map_ivec_size = read_bp_int(stream)
+    map_ivec_pointer = read_bp_int(stream)
+    if read_bp_int(stream) > 0:  # catalog
+        read_bp_int(stream)
+    if ivec_pointer < 0:
+        return None
+    counts = _bit_values(stream, map_ivec_pointer, (map_ivec_size * 8) // row_count, row_count, signed16=False)
+    if counts is None:
+        return None
+    ends = (ivec_pointer + np.cumsum(np.maximum(counts, 0))).tolist()
+    data = stream.data
+    starts = [ivec_pointer, *ends[:-1]]
+    if kind == "B":
+        return [data[a:b] for a, b in zip(starts, ends, strict=True)]
+    return [data[a:b].decode("utf-8", errors="replace") for a, b in zip(starts, ends, strict=True)]
+
+
+def read_column(stream: Stream, column: Column, row_count: int) -> list:
+    """ColumnMap: the values of one column."""
+    start = stream.pos
+    values = _read_column_fast(stream, column, row_count)
+    if values is None:
+        stream.seek(start)
+        return _read_column_scalar(stream, column, row_count)
     return values
 
 

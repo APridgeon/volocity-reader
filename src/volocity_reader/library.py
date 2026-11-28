@@ -13,6 +13,10 @@
 A library is a `<name>.mvd2` Metakit database plus a `Data/` folder of `.aisf` (pixels), `.atsf`
 (timestamps), `.aiix` and `.dat` files. The logic follows Bio-Formats' VolocityReader step by step
 so images, names and sizes come out the same; LZO-compressed "clipping" data is not supported.
+
+Opening a library reads only the .mvd2 (and the small .dat files it links to); everything else at
+that point is `exists`/`size`. Each image's pixel-file header is read the first time its size, type or
+pixels are asked for, so listing a library in a cloud-synced folder doesn't download its pixel data.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ from __future__ import annotations
 import io
 import math
 import os
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Protocol
@@ -62,28 +67,82 @@ class DirectorySource:
         return sorted(p.name for p in d.iterdir()) if d.is_dir() else []
 
 
-@dataclass
 class ImageInfo:
-    """One image stack (a Bio-Formats series)."""
+    """One image stack (a Bio-Formats series).
 
-    index: int
-    name: str  # the sample's path in the library, e.g. '0mins_predawn_Col-0_1' (as Bio-Formats' image name)
-    size_x: int
-    size_y: int
-    size_z: int
-    size_c: int
-    size_t: int
-    dtype: np.dtype
-    pixel_size_um: float | None  # µm per pixel in x
-    pixel_size_y_um: float | None
-    z_step_um: float | None
-    channel_names: list[str] | None = None
-    rgb: bool = False
+    `index`, `name`, `channel_names` and the calibration are known when the library opens. The sizes,
+    `dtype` and `rgb` come from the image's pixel-file header, which is read the first time one of them
+    is used.
+    """
+
+    _FIELDS = (
+        "index", "name", "size_x", "size_y", "size_z", "size_c", "size_t", "dtype",
+        "pixel_size_um", "pixel_size_y_um", "z_step_um", "channel_names", "rgb",
+    )  # fmt: skip
+
+    def __init__(
+        self,
+        library: Library,
+        index: int,
+        name: str,
+        pixel_size_um: float | None,  # µm per pixel in x
+        pixel_size_y_um: float | None,
+        z_step_um: float | None,
+        channel_names: list[str] | None = None,
+    ):
+        self._library = library
+        self.index = index
+        self.name = name  # the sample's path in the library, e.g. 'Plate/leaf_1' (as Bio-Formats' image name)
+        self.pixel_size_um = pixel_size_um
+        self.pixel_size_y_um = pixel_size_y_um
+        self.z_step_um = z_step_um
+        self.channel_names = channel_names
+
+    def _stack(self) -> _Stack:
+        return self._library._loaded_stack(self.index)
+
+    @property
+    def size_x(self) -> int:
+        return self._stack().size_x
+
+    @property
+    def size_y(self) -> int:
+        return self._stack().size_y
+
+    @property
+    def size_z(self) -> int:
+        return self._stack().size_z
+
+    @property
+    def size_c(self) -> int:
+        return self._stack().size_c
+
+    @property
+    def size_t(self) -> int:
+        return self._stack().size_t
+
+    @property
+    def rgb(self) -> bool:
+        return self._stack().rgb
+
+    @property
+    def dtype(self) -> np.dtype:
+        return self._stack().dtype
 
     @property
     def shape(self) -> tuple[int, int, int, int, int]:
         """(t, c, z, y, x)."""
         return (self.size_t, self.size_c, self.size_z, self.size_y, self.size_x)
+
+    def __repr__(self) -> str:
+        return f"ImageInfo({', '.join(f'{f}={getattr(self, f)!r}' for f in self._FIELDS)})"
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ImageInfo):
+            return NotImplemented
+        return all(getattr(self, f) == getattr(other, f) for f in self._FIELDS)
+
+    __hash__ = None  # mutable, like the dataclass it replaces
 
 
 @dataclass
@@ -107,6 +166,12 @@ class _Stack:
     bytes_per_pixel: int = 1
     float_pixels: bool = False
     embedded: bytes | None = None
+    loaded: bool = False  # header read (Library._read_dimensions)
+
+    @property
+    def dtype(self) -> np.dtype:
+        dtype = np.dtype("float32" if self.float_pixels else f"uint{8 * self.bytes_per_pixel}")
+        return dtype.newbyteorder("<" if self.little_endian else ">")
 
 
 def _swap32(value: int) -> int:
@@ -134,6 +199,16 @@ class Library:
             metakit = MetakitReader(f.read())
         self._samples = metakit.table_data(1)
         self._strings = {row[0]: row[1] for row in reversed(metakit.table_data(2))}  # first match wins, as in Java
+        # Indexes over the samples table. The Java code scans every row for each lookup; these give the
+        # same first-match-in-row-order answers without the scans.
+        self._names = [self._get_string(sample[11]) for sample in self._samples]
+        self._rows_by_id: dict = {}
+        self._children: dict = {}
+        for row, sample in enumerate(self._samples):
+            self._rows_by_id.setdefault(sample[0], []).append(row)
+            self._children.setdefault(sample[1], []).append(row)
+        self._parent_names: dict = {}
+        self._lock = threading.Lock()
         self._stacks: list[_Stack] = []
         self.images: list[ImageInfo] = []
         self._init()
@@ -144,25 +219,29 @@ class Library:
         return _java_trim(self._strings.get(string_id))
 
     def _child_index(self, parent_id, child_name: str) -> int:
-        for row, sample in enumerate(self._samples):
-            if parent_id == sample[1] and self._get_string(sample[11]) == child_name:
+        names = self._names
+        for row in self._children.get(parent_id, ()):
+            if names[row] == child_name:
                 return row
         return -1
 
     def _all_children(self, parent_id) -> list[int]:
-        return [row for row, sample in enumerate(self._samples) if parent_id == sample[1]]
+        return list(self._children.get(parent_id, ()))
 
     def _parent_name(self, parent_id) -> str:
+        key = parent_id
+        if key in self._parent_names:
+            return self._parent_names[key]
         name = ""
         while parent_id != 1:
-            original = parent_id
-            for sample in self._samples:
-                if parent_id == sample[0]:
-                    name = f"{self._get_string(sample[11])}/{name}"
-                    parent_id = sample[1]
-                    break
-            if parent_id == original:
+            rows = self._rows_by_id.get(parent_id)
+            if not rows:
                 break
+            name = f"{self._names[rows[0]]}/{name}"
+            if self._samples[rows[0]][1] == parent_id:
+                break
+            parent_id = self._samples[rows[0]][1]
+        self._parent_names[key] = name
         return name
 
     def _data(self, name: str) -> str:
@@ -181,9 +260,10 @@ class Library:
         return s
 
     def _file(self, parent_id) -> str | None:
-        for sample in self._samples:
-            if parent_id == sample[0] and sample[14] is not None:
-                return self._data(f"{str(sample[14]).strip()}.dat")
+        for row in self._rows_by_id.get(parent_id, ()):
+            link = self._samples[row][14]
+            if link is not None:
+                return self._data(f"{str(link).strip()}.dat")
         return None
 
     def _exists(self, name: str | None) -> bool:
@@ -202,7 +282,7 @@ class Library:
         stack_names: list[str] = []
         parent_ids: list[int] = []
         for i, sample in enumerate(samples):
-            name = self._get_string(sample[11])
+            name = self._names[i]
             channel_index = self._child_index(sample[0], "Channels")
             data = sample[13] or b""
             if (
@@ -237,7 +317,7 @@ class Library:
                 channels = self._all_children(samples[channel_index][0])
                 stack.size_c = len(channels)
                 stack.pixels_files = [None] * len(channels)
-                stack.channel_names = [self._get_string(samples[c][11]) for c in channels]
+                stack.channel_names = [self._names[c] for c in channels]
                 for c, row in enumerate(channels):
                     data = self._stream(row)
                     if len(data.data) > 22:
@@ -253,7 +333,7 @@ class Library:
             else:
                 f = self._file(parent)
                 if f is None or not self.source.exists(f):
-                    row = next(r for r, s in enumerate(samples) if s[0] == parent)
+                    row = self._rows_by_id[parent][0]
                     f = EMBEDDED
                     stack.embedded = samples[row][13]
                 stack.pixels_files = [f]
@@ -310,28 +390,28 @@ class Library:
             i += 1
 
         for index, stack in enumerate(stacks):
-            name = stack_names[index]
-            self._read_dimensions(stack)
             self._stacks.append(stack)
-            dtype = np.dtype("float32" if stack.float_pixels else f"uint{8 * stack.bytes_per_pixel}")
-            dtype = dtype.newbyteorder("<" if stack.little_endian else ">")
             self.images.append(
                 ImageInfo(
+                    self,
                     index=index,
-                    name=name,
-                    size_x=stack.size_x,
-                    size_y=stack.size_y,
-                    size_z=stack.size_z,
-                    size_c=stack.size_c,
-                    size_t=stack.size_t,
-                    dtype=dtype,
+                    name=stack_names[index],
                     pixel_size_um=stack.physical_x,
                     pixel_size_y_um=stack.physical_y,
                     z_step_um=stack.physical_z,
                     channel_names=stack.channel_names,
-                    rgb=stack.rgb,
                 )
             )
+
+    def _loaded_stack(self, index: int) -> _Stack:
+        """The stack with its header read (once, on first use)."""
+        stack = self._stacks[index]
+        if not stack.loaded:
+            with self._lock:
+                if not stack.loaded:
+                    self._read_dimensions(stack)
+                    stack.loaded = True
+        return stack
 
     def _read_dimensions(self, stack: _Stack) -> None:
         stack.little_endian = True
@@ -414,9 +494,9 @@ class Library:
 
     # -- pixels (VolocityReader.openBytes) ---------------------------------------------------------------
 
-    def read_plane(self, index: int, z: int, channel: int = 0, t: int = 0) -> np.ndarray:
-        """One (y, x) plane, or (y, x, 3) for RGB stacks. Missing data reads as zeros, as in Bio-Formats."""
-        info, stack = self.images[index], self._stacks[index]
+    def _read_planes(self, index: int, zs: range, channel: int, t: int) -> np.ndarray:
+        """Planes `zs` of one channel and timepoint as a (len(zs), y, x[, 3]) native-order array."""
+        stack = self._loaded_stack(index)
         if stack.clipping_data:
             raise NotImplementedError("LZO-compressed Volocity clipping data isn't supported")
         effective_c = 1 if stack.rgb else stack.size_c
@@ -424,36 +504,70 @@ class Library:
         if c >= effective_c:
             raise IndexError(f"channel {channel} requested but image {index} has {effective_c} channel(s)")
         plane_size = self._plane_bytes(stack)
-        shape = (info.size_y, info.size_x, 3) if stack.rgb else (info.size_y, info.size_x)
-        dtype = info.dtype
-        blank = np.zeros(shape, dtype=dtype.newbyteorder("="))
+        shape = (stack.size_y, stack.size_x, 3) if stack.rgb else (stack.size_y, stack.size_x)
+        dtype = stack.dtype
+        out = np.zeros((len(zs), *shape), dtype=dtype.newbyteorder("="))  # missing data reads as zeros
         name = stack.pixels_files[c]
         if not self._exists(name):
-            return blank
-        no = c + effective_c * (z + info.size_z * t)  # XYCZT
+            return out
         length = self._size(stack, name)
         planes_in_file = length // plane_size
-        plane_index = no // effective_c
-        padding = t * stack.plane_padding
-        if planes_in_file == info.size_t:
-            plane_index = t
-            padding = stack.block_size - (plane_size % stack.block_size)
-            if padding == stack.block_size:
-                padding = 0
-            padding *= t
-        offset = stack.block_size + plane_index * plane_size + padding
-        if offset >= length or offset + plane_size > length:
-            return blank
+        offsets = []
+        for z in zs:
+            no = c + effective_c * (z + stack.size_z * t)  # XYCZT
+            plane_index = no // effective_c
+            padding = t * stack.plane_padding
+            if planes_in_file == stack.size_t:
+                plane_index = t
+                padding = stack.block_size - (plane_size % stack.block_size)
+                if padding == stack.block_size:
+                    padding = 0
+                padding *= t
+            offset = stack.block_size + plane_index * plane_size + padding
+            offsets.append(None if offset >= length or offset + plane_size > length else offset)
+        if all(o is None for o in offsets):
+            return out
+        if out[0].nbytes != plane_size:
+            raise ValueError(f"a {plane_size}-byte plane doesn't hold a {shape} {dtype} array")
+        flat = memoryview(out.reshape(-1).view(np.uint8))
         with self._open(stack, name) as f:
-            f.seek(offset)
-            raw = f.read(plane_size)
-        plane = np.frombuffer(raw, dtype=dtype).reshape(shape)
-        return plane.astype(dtype.newbyteorder("="))
+            i = 0
+            while i < len(offsets):  # read each run of consecutive planes in one go
+                if offsets[i] is None:
+                    i += 1
+                    continue
+                j = i + 1
+                while j < len(offsets) and offsets[j] == offsets[j - 1] + plane_size:
+                    j += 1
+                _read_into(f, offsets[i], flat[i * plane_size : j * plane_size])
+                i = j
+        if not dtype.isnative:
+            out.byteswap(inplace=True)
+        return out
+
+    def read_plane(self, index: int, z: int, channel: int = 0, t: int = 0) -> np.ndarray:
+        """One (y, x) plane, or (y, x, 3) for RGB stacks. Missing data reads as zeros, as in Bio-Formats."""
+        return self._read_planes(index, range(z, z + 1), channel, t)[0]
 
     def read(self, index: int, channel: int = 0, t: int = 0) -> np.ndarray:
         """The (z, y, x) stack of one channel at one timepoint."""
-        info = self.images[index]
-        return np.stack([self.read_plane(index, z, channel, t) for z in range(info.size_z)])
+        return self._read_planes(index, range(self._loaded_stack(index).size_z), channel, t)
+
+
+def _read_into(f: BinaryIO, offset: int, buf: memoryview) -> None:
+    """Fill `buf` from `offset` in `f`, straight into its memory when the file object allows it."""
+    f.seek(offset)
+    readinto = getattr(f, "readinto", None)
+    if readinto is None:
+        data = f.read(len(buf))
+        buf[: len(data)] = data
+        return
+    got = 0
+    while got < len(buf):
+        n = readinto(buf[got:])
+        if not n:
+            break
+        got += n
 
 
 def open_library(

@@ -21,12 +21,13 @@ plane = lib.read_plane(0, z=3)     # one (y, x) plane
 
 - `images` lists the stacks in library order. `name` is the sample's path in the library, e.g. `Plate/leaf_1`, and is the same as Bio-Formats' image name. Volocity often gives several images the same name.
 - `shape` is `(t, c, z, y, x)`. `pixel_size_um` and `z_step_um` come from the library's calibration, or are `None` if it has none.
-- Opening a library reads only the `.mvd2` and the small header of each pixel file. Pixels are read a plane at a time when asked for.
+- Opening a library reads only the `.mvd2`, and checks which pixel files exist and how big they are. An image's pixel-file header is read the first time you use its size, `shape`, `dtype` or pixels. In a OneDrive, Dropbox or iCloud folder this means listing a library doesn't download its pixel data: only the images you use are fetched. `name`, `channel_names`, `pixel_size_um` and `z_step_um` are there straight away.
+- `read` reads a whole stack straight into one numpy array, with one read per run of consecutive planes.
 - To read from somewhere other than the local disk (e.g. browser `File` objects, or a zip), pass `open_library(source=..., mvd2_name=...)` with an object that has `exists(name)`, `size(name)`, `open(name)` and `list(directory)` for paths relative to the library folder (`"Data/12.aisf"`).
 
 ## Compatibility
 
-On a 36-image library (1024 × 1344 × 11–41 slices, 16-bit), every image was pixel-identical to Bio-Formats 8.5.0 (read through `bioio-bioformats`), with the same names, pixel size and z-step. Opening it took 0.2 s instead of about 10 s.
+On a 36-image library (1024 × 1344 × 11–41 slices, 16-bit), every image was pixel-identical to Bio-Formats 8.5.0 (read through `bioio-bioformats`), with the same names, pixel size and z-step. Opening it takes about 3 ms (Bio-Formats: about 10 s), and stacks read at several GB/s from a warm disk cache. A 4,300-row, 180-image library opens in about 20 ms.
 
 Bio-Formats' quirks are kept on purpose so results match it. For example, when an image's pixel file is missing it drops the image but not its name, so later images shift names.
 
