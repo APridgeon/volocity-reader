@@ -12,6 +12,11 @@ license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = ["numpy"]
 
+[project.urls]
+Homepage = "https://github.com/APridgeon/volocity-reader"
+Issues = "https://github.com/APridgeon/volocity-reader/issues"
+Releases = "https://github.com/APridgeon/volocity-reader/releases"
+
 [project.optional-dependencies]
 test = ["pytest", "ruff"]
 

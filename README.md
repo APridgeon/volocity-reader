@@ -5,7 +5,14 @@ Read [Volocity](https://www.quorumtechnologies.com/volocity) image libraries (a 
 It's a port of the Volocity reader in [Bio-Formats](https://www.openmicroscopy.org/bio-formats/) (`VolocityReader`, plus the `ome-metakit` database reader), so it finds the same images, sizes and pixels, but it fixes the places where Bio-Formats gets things wrong (see below). Because it's pure Python it also runs in the browser under [Pyodide](https://pyodide.org).
 
 ```bash
-pip install git+https://github.com/APridgeon/volocity-reader
+pip install git+https://github.com/APridgeon/volocity-reader@v0.3.0   # a release
+pip install git+https://github.com/APridgeon/volocity-reader          # the latest main
+```
+
+Each [release](https://github.com/APridgeon/volocity-reader/releases) also has a wheel attached. You can install it without git, or with `micropip` under Pyodide:
+
+```bash
+pip install https://github.com/APridgeon/volocity-reader/releases/download/v0.3.0/volocity_reader-0.3.0-py3-none-any.whl
 ```
 
 ```python
@@ -50,6 +57,16 @@ pytest
 ```
 
 The tests build tiny synthetic libraries, so no real data is shipped.
+
+## Making a release
+
+Bump `__version__` in `src/volocity_reader/__init__.py`, commit, then push a matching tag:
+
+```bash
+git tag v0.3.1 && git push origin v0.3.1
+```
+
+The `release` workflow checks that the tag matches the version. It builds the wheel and source archive, tests the wheel, and publishes a GitHub release with both attached.
 
 ## Licence
 
